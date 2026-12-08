@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "smartatb",
+  "version": "${version}",
+  "name": "SmartATB Standalone 1.21.11",
+  "description": "Layer-by-layer AutoBuild, Standalone EasyPlace (No Meteor), Auto /order, Auto /sell 8 buckets, AutoEat Cooked Beef, Multi-Acc Co-op, 100% Gaussian Random Delay.",
+  "authors": ["SmartATB"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.smartatb.SmartAtbClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.18.1",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
