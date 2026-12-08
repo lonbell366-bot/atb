@@ -384,4 +384,281 @@ public final class AtbWorld {
         private boolean canStand(ClientWorld w, BlockPos feet) {
             if (!isSolid(w, feet.down()) || !isPassable(w, feet) || !isPassable(w, feet.up())) return false;
             BlockState fl = w.getBlockState(feet.down());
-      
+                  return !fl.isOf(Blocks.LAVA) && !fl.isOf(Blocks.MAGMA_BLOCK) && !fl.isOf(Blocks.CACTUS) && !fl.isOf(Blocks.CAMPFIRE);
+        }
+
+        private boolean isSolid(ClientWorld w, BlockPos p) {
+            BlockState s = w.getBlockState(p);
+            return !s.isAir() && s.isSolidBlock(w, p);
+        }
+
+        private boolean isPassable(ClientWorld w, BlockPos p) {
+            BlockState s = w.getBlockState(p);
+            return s.getCollisionShape(w, p).isEmpty() && !s.isOf(Blocks.LAVA);
+        }
+    }
+
+    // ===================== 4. MASTER BUILD ENGINE =====================
+    public static final class BuildEngine {
+        private enum State { IDLE, SELECT, WALKING, AIMING, SNEAKING, ACTING, VERIFYING }
+
+        private final HumanDelay delay = new HumanDelay();
+        private final LegitRotator rotator = new LegitRotator();
+        private final EasyPlace easyPlace = new EasyPlace();
+        private final LayerPlanner planner = new LayerPlanner();
+        private final Pathfinder pathfinder = new Pathfinder();
+        private final OrderRestock orderRestock = new OrderRestock();
+        private final AutoSellBuckets sellBuckets = new AutoSellBuckets();
+        private final AutoEat autoEat = new AutoEat();
+        private final CoopSync coop;
+
+        private State state = State.IDLE;
+        private boolean running = false;
+        private LayerPlanner.Task task;
+        private EasyPlace.PlacementPlan plan;
+        private List<BlockPos> path = List.of();
+        private int pathIdx = 0;
+        private long verifyStartMs = 0L, sneakReleaseMs = 0L;
+        private String status = "Idle";
+
+        public BuildEngine(CoopSync coop) { this.coop = coop; }
+
+        public boolean isRunning() { return running; }
+
+        public void setRunning(boolean run, MinecraftClient client) {
+            this.running = run;
+            if (!run) {
+                if (task != null) coop.releaseBlock(task.pos());
+                task = null; plan = null;
+                orderRestock.abort(client);
+                sellBuckets.abort(client);
+                autoEat.stopEating(client);
+                stopMove(client);
+                rotator.cancel();
+                state = State.IDLE;
+                status = "Paused";
+            } else {
+                state = State.SELECT;
+                status = "Starting...";
+            }
+        }
+
+        public void onTick(MinecraftClient client) {
+            if (client.player == null || client.world == null || client.interactionManager == null) return;
+            rotator.tick(client);
+            easyPlace.tickSwapBack(client, delay);
+
+            // Uu tien 1: AutoEat thit bo chin khi <= 3 dui
+            if (autoEat.isEating() || autoEat.shouldStartEating(client.player)) {
+                stopMove(client);
+                status = "AutoEat: Thit bo chin (<=3 dui)";
+                autoEat.tick(client, delay);
+                return;
+            }
+
+            if (!running || !planner.isLoaded()) return;
+            ClientPlayerEntity player = client.player;
+
+            if (coop.isEnabled() && delay.canAct(HumanDelay.ActionType.COOP_SYNC_POLL)) {
+                coop.broadcastMyPosition(player.getBlockPos());
+                delay.markActed(HumanDelay.ActionType.COOP_SYNC_POLL);
+            }
+
+            // Uu tien 2: Auto /sell khi du >= 8 xo rong
+            if (sellBuckets.isActive() || (!orderRestock.isActive() && sellBuckets.shouldTrigger(player))) {
+                stopMove(client);
+                if (!sellBuckets.isActive()) sellBuckets.start();
+                status = "AutoSell: >= 8 xo rong";
+                sellBuckets.tick(client, delay);
+                return;
+            }
+
+            // Uu tien 3: Auto /order lay vua du nhieu mon cho ca tang Y
+            if (orderRestock.isActive()) {
+                stopMove(client);
+                status = orderRestock.getStatusText();
+                orderRestock.tick(client, delay);
+                return;
+            }
+
+            if (sneakReleaseMs > 0L && System.currentTimeMillis() >= sneakReleaseMs) {
+                if (!keepSafeWalk(client)) client.options.sneakKey.setPressed(false);
+                sneakReleaseMs = 0L;
+            }
+
+            if (delay.isInMicroPause()) {
+                status = "Micro-pause (Anti-Ban)";
+                return;
+            }
+
+            switch (state) {
+                case SELECT -> {
+                    Optional<LayerPlanner.Task> next = planner.selectNext(client.world, player.getBlockPos(), player.getInventory(), coop);
+                    if (next.isEmpty()) {
+                        if (Config.get().autoOrderRestockEnabled) {
+                            Map<Item, Integer> missing = planner.computeMissingForCurrentLayer(client.world, player.getInventory(), coop);
+                            if (!missing.isEmpty() && orderRestock.startRestockForLayer(missing)) {
+                                status = "Thieu " + missing.size() + " loai -> /order";
+                                return;
+                            }
+                        }
+                        status = "Waiting / Layer Y=" + planner.getCurrentY();
+                        return;
+                    }
+                    LayerPlanner.Task t = next.get();
+                    if (entityBlocking(client, t.pos())) { planner.defer(t.pos(), 3000L); return; }
+                    if (coop.isEnabled() && !coop.claimBlock(t.pos())) return;
+
+                    task = t; plan = null;
+                    path = pathfinder.findPath(client.world, player.getBlockPos(), t.pos(), coop);
+                    pathIdx = 0;
+                    state = path.isEmpty() ? State.AIMING : State.WALKING;
+                    status = "Y=" + planner.getCurrentY() + " | " + t.expected().getBlock().getName().getString();
+                }
+
+                case WALKING -> {
+                    if (task == null) { state = State.SELECT; return; }
+                    if (pathIdx >= path.size() || inReach(player, task.pos())) {
+                        stopMove(client);
+                        state = State.AIMING;
+                        return;
+                    }
+                    stepTo(client, path.get(pathIdx));
+                    if (player.getBlockPos().isWithinDistance(path.get(pathIdx), 0.78)) pathIdx++;
+                }
+
+                case AIMING -> {
+                    if (task == null) { state = State.SELECT; return; }
+                    Item need = task.expected().getBlock().asItem();
+                    if (!InvHelper.ensureItemInMainHand(client, need, Config.get().buildHotbarSlot, delay)) {
+                        if (!InvHelper.hasItemAnywhere(player.getInventory(), need)) {
+                            coop.releaseBlock(task.pos());
+                            task = null;
+                            state = State.SELECT;
+                        }
+                        return;
+                    }
+                    Optional<EasyPlace.PlacementPlan> solved = easyPlace.solvePlacement(client.world, task.pos(), task.expected(), rotator);
+                    if (solved.isEmpty()) {
+                        planner.defer(task.pos(), 2200L);
+                        coop.releaseBlock(task.pos());
+                        task = null;
+                        state = State.SELECT;
+                        return;
+                    }
+                    plan = solved.get();
+                    if (!delay.canAct(HumanDelay.ActionType.ROTATE_RETARGET)) return;
+                    rotator.aimAt(player, plan.hitPoint(), delay);
+                    state = State.SNEAKING;
+                }
+
+                case SNEAKING -> {
+                    if (rotator.isRotating()) return;
+                    if (plan == null) { state = State.SELECT; return; }
+                    if (plan.mustSneak()) {
+                        if (!client.options.sneakKey.isPressed()) {
+                            if (!delay.canAct(HumanDelay.ActionType.SNEAK_TOGGLE)) return;
+                            client.options.sneakKey.setPressed(true);
+                            delay.markActed(HumanDelay.ActionType.SNEAK_TOGGLE);
+                            return;
+                        }
+                        if (!delay.canAct(HumanDelay.ActionType.SNEAK_TOGGLE)) return;
+                    }
+                    state = State.ACTING;
+                }
+
+                case ACTING -> {
+                    if (rotator.isRotating() || task == null || plan == null) return;
+                    if (!delay.canAct(HumanDelay.ActionType.PLACE_BLOCK)) return;
+
+                    BlockHitResult hit = rotator.verifyLegitRaycast(client, plan.supportPos(), plan.supportFace(), Config.get().maxPlaceReach);
+                    if (hit == null) {
+                        planner.defer(task.pos(), 1600L);
+                        coop.releaseBlock(task.pos());
+                        task = null;
+                        state = State.SELECT;
+                        return;
+                    }
+
+                    ActionResult res = client.interactionManager.interactBlock(player, Hand.MAIN_HAND, hit);
+                    if (res.isAccepted()) player.swingHand(Hand.MAIN_HAND);
+                    delay.markActed(HumanDelay.ActionType.PLACE_BLOCK);
+                    sneakReleaseMs = System.currentTimeMillis() + HumanDelay.sampleGaussian(60, 145, 98, 20);
+
+                    if (Config.get().verifyServerBlockState) {
+                        verifyStartMs = System.currentTimeMillis();
+                        state = State.VERIFYING;
+                    } else {
+                        coop.releaseBlock(task.pos());
+                        task = null;
+                        state = State.SELECT;
+                    }
+                }
+
+                case VERIFYING -> {
+                    if (task == null) { state = State.SELECT; return; }
+                    if (LayerPlanner.isMatch(client.world.getBlockState(task.pos()), task.expected())) {
+                        coop.releaseBlock(task.pos());
+                        task = null;
+                        state = State.SELECT;
+                    } else if (System.currentTimeMillis() - verifyStartMs > 1150L) {
+                        planner.recordFail(task.pos());
+                        coop.releaseBlock(task.pos());
+                        task = null;
+                        state = State.SELECT;
+                    }
+                }
+
+                case IDLE -> {}
+            }
+        }
+
+        private void stepTo(MinecraftClient client, BlockPos node) {
+            ClientPlayerEntity p = client.player;
+            if (p == null) return;
+            if (!rotator.isRotating() && delay.canAct(HumanDelay.ActionType.PATH_STEP_TURN)) {
+                rotator.aimAt(p, Vec3d.ofBottomCenter(node).add(0, 1.4, 0), delay);
+                delay.markActed(HumanDelay.ActionType.PATH_STEP_TURN);
+            }
+            client.options.forwardKey.setPressed(true);
+            if (Config.get().safeWalk) client.options.sneakKey.setPressed(keepSafeWalk(client));
+            if (node.getY() > p.getBlockPos().getY() && p.isOnGround() && delay.canAct(HumanDelay.ActionType.JUMP_ACTION)) {
+                p.jump();
+                delay.markActed(HumanDelay.ActionType.JUMP_ACTION);
+            }
+        }
+
+        private boolean keepSafeWalk(MinecraftClient c) {
+            return Config.get().safeWalk && c.player != null && c.world != null
+                && c.world.getBlockState(c.player.getBlockPos().down()).isAir();
+        }
+
+        private void stopMove(MinecraftClient c) {
+            if (c == null || c.options == null) return;
+            c.options.forwardKey.setPressed(false);
+            if (!keepSafeWalk(c)) c.options.sneakKey.setPressed(false);
+        }
+
+        private boolean entityBlocking(MinecraftClient c, BlockPos pos) {
+            Box box = new Box(pos);
+            for (Entity e : c.world.getOtherEntities(null, box)) {
+                if (e.isAlive() && !e.isSpectator()) return true;
+            }
+            return false;
+        }
+
+        private boolean inReach(ClientPlayerEntity p, BlockPos pos) {
+            double r = Config.get().maxPlaceReach;
+            return !p.getBoundingBox().intersects(new Box(pos))
+                && p.getEyePos().squaredDistanceTo(Vec3d.ofCenter(pos)) <= r * r;
+        }
+
+        public LayerPlanner getPlanner() { return planner; }
+        public EasyPlace getEasyPlace() { return easyPlace; }
+        public HumanDelay getDelay() { return delay; }
+        public LegitRotator getRotator() { return rotator; }
+        public CoopSync getCoop() { return coop; }
+        public String getStatus() { return status; }
+    }
+            }
+
