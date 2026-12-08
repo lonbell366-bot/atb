@@ -450,4 +450,45 @@ public final class AtbCore {
         private Boolean resolveUpperHalf(BlockState s) {
             if (s.contains(Properties.SLAB_TYPE)) {
                 SlabType t = s.get(Properties.SLAB_TYPE);
-                if (t == Sla
+                                if (t == SlabType.BOTTOM) return false;
+            }
+            if (s.contains(Properties.BLOCK_HALF)) return s.get(Properties.BLOCK_HALF) == BlockHalf.TOP;
+            return null;
+        }
+
+        private Direction resolvePreferredSupportNeighbor(BlockState s) {
+            Block b = s.getBlock();
+            if (b instanceof HopperBlock && s.contains(HopperBlock.FACING)) {
+                return s.get(HopperBlock.FACING);
+            }
+            if (s.contains(Properties.AXIS)) {
+                return switch (s.get(Properties.AXIS)) {
+                    case X -> Direction.WEST;
+                    case Y -> Direction.DOWN;
+                    case Z -> Direction.NORTH;
+                };
+            }
+            if (b instanceof WallTorchBlock && s.contains(Properties.HORIZONTAL_FACING)) {
+                return s.get(Properties.HORIZONTAL_FACING).getOpposite();
+            }
+            return null;
+        }
+
+        private boolean isSolidSupport(ClientWorld world, BlockPos pos) {
+            BlockState s = world.getBlockState(pos);
+            return !s.isAir() && !s.isReplaceable();
+        }
+
+        private boolean touchesContainer(ClientWorld world, BlockPos pos) {
+            for (Direction d : Direction.values()) {
+                Block b = world.getBlockState(pos.offset(d)).getBlock();
+                if (b instanceof ChestBlock || b instanceof HopperBlock || b instanceof BarrelBlock
+                    || b instanceof DispenserBlock || b instanceof FurnaceBlock || b instanceof CraftingTableBlock) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+}
+
