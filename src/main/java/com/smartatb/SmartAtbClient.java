@@ -3,9 +3,9 @@ package com.smartatb;
 import com.smartatb.AtbAutomation.CoopSync;
 import com.smartatb.AtbCore.Config;
 import com.smartatb.AtbCore.InvHelper;
+import com.smartatb.AtbSchem.SchematicLoader;
+import com.smartatb.AtbSchem.SchematicModel;
 import com.smartatb.AtbWorld.BuildEngine;
-import com.smartatb.AtbWorld.SchematicLoader;
-import com.smartatb.AtbWorld.SchematicModel;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
@@ -97,6 +97,7 @@ public final class SmartAtbClient implements ClientModInitializer {
 
         if (args.length == 1 || args[1].equalsIgnoreCase("help")) {
             chat(client, "§a[SmartATB] Lenh .bb:");
+            chat(client, "§7.bb sync §f- Lay schem dang load trong Litematica & tu chay");
             chat(client, "§7.bb load <file> §f- Tai file tu .minecraft/schematics/");
             chat(client, "§7.bb origin §f- Dat goc schem ngay chan");
             chat(client, "§7.bb start / stop §f- Bat/tat AutoBuild");
@@ -106,14 +107,20 @@ public final class SmartAtbClient implements ClientModInitializer {
         }
 
         switch (args[1].toLowerCase(Locale.ROOT)) {
+            case "sync" -> {
+                if (!engine.syncFromLitematicaNow(client, true)) {
+                    chat(client, "§cKhong thay schem nao dang bat trong Litematica.");
+                }
+            }
             case "load" -> {
                 if (args.length < 3) { chat(client, "§cDung: .bb load <ten_file>"); return false; }
                 Path path = client.runDirectory.toPath().resolve("schematics").resolve(args[2]);
                 try {
                     loadedModel = SchematicLoader.load(path);
                     if (client.player != null) loadedModel.setOrigin(client.player.getBlockPos());
-                    engine.getPlanner().load(loadedModel.toWorldBlocks(), engine.getCoop());
+                    engine.getPlanner().load(loadedModel.getName(), loadedModel.toWorldBlocks(), engine.getCoop());
                     chat(client, "§aDa tai " + loadedModel.getName() + " (" + loadedModel.getTotalBlockCount() + " blocks)");
+                    if (LitematicaBridge.autoStartOnLoad) engine.setRunning(true, client);
                 } catch (Exception e) {
                     chat(client, "§cLoi tai file: " + e.getMessage());
                 }
@@ -122,7 +129,7 @@ public final class SmartAtbClient implements ClientModInitializer {
                 if (loadedModel == null || client.player == null) { chat(client, "§cChua tai schem."); return false; }
                 BlockPos pos = client.player.getBlockPos();
                 loadedModel.setOrigin(pos);
-                engine.getPlanner().load(loadedModel.toWorldBlocks(), engine.getCoop());
+                engine.getPlanner().load(loadedModel.getName(), loadedModel.toWorldBlocks(), engine.getCoop());
                 chat(client, "§aDat goc schem tai " + pos.toShortString());
             }
             case "start" -> { engine.setRunning(true, client); chat(client, "§aSmartATB: BAT"); }
@@ -170,11 +177,11 @@ public final class SmartAtbClient implements ClientModInitializer {
         MinecraftClient client = MinecraftClient.getInstance();
         if (client.player == null || client.world == null || client.options.hudHidden) return;
 
-        int x = 10, y = 10, w = 235, h = 68;
+        int x = 10, y = 10, w = 245, h = 80;
         ctx.fill(x, y, x + w, y + h, 0xAA141821);
         ctx.fill(x, y, x + w, y + 2, engine.isRunning() ? 0xFF38D39F : 0xFF6B7280);
 
-        String title = "SmartATB 1.21.11 [" + (engine.isRunning() ? "ON" : "OFF") + "]";
+        String title = "SmartATB [" + (engine.isRunning() ? "ON" : "OFF") + "] " + engine.getPlanner().getLoadedName();
         ctx.drawText(client.textRenderer, title, x + 7, y + 6, 0xFFFFFFFF, true);
 
         double pct = engine.getPlanner().getProgressPercent(client.world);
@@ -187,9 +194,11 @@ public final class SmartAtbClient implements ClientModInitializer {
         String info = "Xo: " + buckets + "/" + Config.get().emptyBucketSellThreshold
             + " | Bo: " + beef + " | EP: " + (Config.get().easyPlaceEnabled ? "ON" : "OFF");
         ctx.drawText(client.textRenderer, info, x + 7, y + 32, 0xFF93C5FD, true);
-        ctx.drawText(client.textRenderer, "TT: " + engine.getStatus(), x + 7, y + 46, 0xFFFDE68A, true);
+        ctx.drawText(client.textRenderer, "AutoSync: " + (LitematicaBridge.autoSyncEnabled ? "ON" : "OFF")
+            + " | AutoRun: " + (LitematicaBridge.autoStartOnLoad ? "ON" : "OFF"), x + 7, y + 45, 0xFFA7F3D0, true);
+        ctx.drawText(client.textRenderer, "TT: " + engine.getStatus(), x + 7, y + 58, 0xFFFDE68A, true);
 
-        int bx = x + 7, by = y + 59, bw = w - 14;
+        int bx = x + 7, by = y + 71, bw = w - 14;
         ctx.fill(bx, by, bx + bw, by + 4, 0xFF374151);
         int fw = (int) Math.round(bw * Math.max(0.0, Math.min(100.0, pct)) / 100.0);
         ctx.fill(bx, by, bx + fw, by + 4, 0xFF38D39F);
@@ -206,11 +215,26 @@ public final class SmartAtbClient implements ClientModInitializer {
         @Override
         protected void init() {
             Config cfg = Config.get();
-            int cx = this.width / 2, y = 40, bw = 240, bh = 20, gap = 24;
+            int cx = this.width / 2, y = 28, bw = 240, bh = 18, gap = 21;
 
-            addBtn(cx, y, bw, bh, "AutoBuild: " + (engine.isRunning() ? "ON" : "OFF"), b -> {
+            addBtn(cx, y, bw, bh, "AutoBuild: " + onOff(engine.isRunning()), b -> {
                 engine.setRunning(!engine.isRunning(), MinecraftClient.getInstance());
-                b.setMessage(Text.literal("AutoBuild: " + (engine.isRunning() ? "ON" : "OFF")));
+                b.setMessage(Text.literal("AutoBuild: " + onOff(engine.isRunning())));
+            }); y += gap;
+
+            addBtn(cx, y, bw, bh, "Auto Load Litematica: " + onOff(LitematicaBridge.autoSyncEnabled), b -> {
+                LitematicaBridge.autoSyncEnabled = !LitematicaBridge.autoSyncEnabled;
+                b.setMessage(Text.literal("Auto Load Litematica: " + onOff(LitematicaBridge.autoSyncEnabled)));
+            }); y += gap;
+
+            addBtn(cx, y, bw, bh, "Tu dong xay khi load schem: " + onOff(LitematicaBridge.autoStartOnLoad), b -> {
+                LitematicaBridge.autoStartOnLoad = !LitematicaBridge.autoStartOnLoad;
+                b.setMessage(Text.literal("Tu dong xay khi load schem: " + onOff(LitematicaBridge.autoStartOnLoad)));
+            }); y += gap;
+
+            addBtn(cx, y, bw, bh, "Sync Litematica ngay & Chay", b -> {
+                engine.syncFromLitematicaNow(MinecraftClient.getInstance(), true);
+                this.close();
             }); y += gap;
 
             addBtn(cx, y, bw, bh, "Ngoi Sneak khi dat: " + onOff(cfg.sneakBeforePlace), b -> {
@@ -243,7 +267,7 @@ public final class SmartAtbClient implements ClientModInitializer {
                 if (cfg.coopEnabled) engine.getCoop().startNetwork();
                 else engine.getCoop().stopNetwork();
                 b.setMessage(Text.literal("Co-op (" + cfg.coopTotalWorkers + " acc): " + onOff(cfg.coopEnabled)));
-            }); y += gap + 6;
+            }); y += gap + 4;
 
             this.addDrawableChild(ButtonWidget.builder(Text.literal("Dong"), b -> this.close())
                 .dimensions(cx - 60, y, 120, bh).build());
@@ -259,8 +283,7 @@ public final class SmartAtbClient implements ClientModInitializer {
         @Override
         public void render(DrawContext context, int mouseX, int mouseY, float delta) {
             super.render(context, mouseX, mouseY, delta);
-            context.drawCenteredTextWithShadow(this.textRenderer, this.title, this.width / 2, 16, 0xFFFFFFFF);
+            context.drawCenteredTextWithShadow(this.textRenderer, this.title, this.width / 2, 10, 0xFFFFFFFF);
         }
     }
-        }
-                   
+                                          }
